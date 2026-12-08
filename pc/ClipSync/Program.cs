@@ -10,6 +10,13 @@ static class Program
     {
         using var mutex = new Mutex(true, "ClipSync-single-instance", out bool first);
         if (!first) return;
+
+        // Last line of defense: log unexpected errors and keep running instead of crashing.
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) => Log.Write("UI error: " + e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) => Log.Write("Fatal error: " + e.ExceptionObject);
+        TaskScheduler.UnobservedTaskException += (_, e) => { Log.Write("Background error: " + e.Exception.InnerException?.Message); e.SetObserved(); };
+
         ApplicationConfiguration.Initialize();
         Application.Run(new TrayContext());
     }
@@ -43,7 +50,7 @@ sealed class TrayContext : ApplicationContext
     readonly Hub _hub;
     readonly NotifyIcon _tray;
     readonly ClipboardWatcher _watcher;
-    readonly BluetoothServer _bt = new();
+    BluetoothServer? _bt; // kept in a field so the listener is not garbage collected
     readonly Control _ui = new(); // used to marshal calls onto the UI thread
     readonly ToolStripMenuItem _status = new("Nessun dispositivo connesso") { Enabled = false };
     readonly ToolStripMenuItem _btStatus = new("Bluetooth: avvio…") { Enabled = false };
@@ -78,17 +85,32 @@ sealed class TrayContext : ApplicationContext
 
         _ = Task.Run(() => WifiConnector.RunAsync(_hub)); // outgoing only: no port is opened on this PC
         _ = StartBluetoothAsync();
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
         UpdateStatus();
     }
 
+    /// <summary>Starts the Bluetooth server, retrying every minute (adapter off, driver not ready after boot…).</summary>
     async Task StartBluetoothAsync()
     {
-        try { await _bt.StartAsync(_hub); _btStatus.Text = "Bluetooth: pronto"; Log.Write("Bluetooth server started"); }
-        catch (Exception e)
+        for (int attempt = 0; ; attempt++)
         {
-            _btStatus.Text = "Bluetooth: non disponibile";
-            Log.Write("Bluetooth failed: " + e);
-            _tray.ShowBalloonTip(5000, "ClipSync", "Bluetooth non disponibile: " + e.Message, ToolTipIcon.Warning);
+            try
+            {
+                var bt = new BluetoothServer();
+                await bt.StartAsync(_hub);
+                _bt = bt;
+                _btStatus.Text = "Bluetooth: pronto";
+                Log.Write("Bluetooth server started");
+                return;
+            }
+            catch (Exception e)
+            {
+                _btStatus.Text = "Bluetooth: non disponibile, riprovo…";
+                Log.Write("Bluetooth failed: " + e.Message);
+                if (attempt == 0)
+                    _tray.ShowBalloonTip(5000, "ClipSync", "Bluetooth non disponibile, uso solo il Wi-Fi. Riprovo ogni minuto.", ToolTipIcon.Info);
+            }
+            await Task.Delay(TimeSpan.FromMinutes(1));
         }
     }
 
@@ -167,8 +189,15 @@ sealed class TrayContext : ApplicationContext
         return Icon.FromHandle(bmp.GetHicon());
     }
 
+    /// <summary>After sleep/hibernate, reconnect to the phone right away instead of waiting.</summary>
+    void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume) { Log.Write("Resume from sleep"); WifiConnector.Poke(); }
+    }
+
     protected override void ExitThreadCore()
     {
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
         _tray.Visible = false;
         _tray.Dispose();
         _watcher.Dispose();

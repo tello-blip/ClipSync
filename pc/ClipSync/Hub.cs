@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text;
 
 namespace ClipSync;
 
@@ -9,21 +10,24 @@ namespace ClipSync;
 /// </summary>
 public sealed class Hub
 {
-    sealed class Client(Stream stream, string transport, string remote)
+    sealed class Client(Stream stream, string transport, string remote, byte[] sessionKey)
     {
         public readonly Stream Stream = stream;
         public readonly string Transport = transport;
         public readonly string Remote = remote;
+        public readonly byte[] SessionKey = sessionKey;
+        /// <summary>Wi-Fi addresses the phone reported, so we do not open a second connection to it.</summary>
+        public volatile string[] PhoneIps = [];
         readonly SemaphoreSlim _writeLock = new(1, 1);
 
-        public async Task SendAsync(byte[] body)
+        public async Task SendAsync(byte type, long id, byte[] payload)
         {
             await _writeLock.WaitAsync();
             try
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(120));
                 using var reg = timeout.Token.Register(Close);
-                await Protocol.WriteFrameAsync(Stream, body, timeout.Token);
+                await Protocol.WriteFrameAsync(Stream, Protocol.Seal(SessionKey, type, id, payload), timeout.Token);
             }
             catch { Close(); }
             finally { _writeLock.Release(); }
@@ -36,6 +40,8 @@ public sealed class Hub
     readonly List<Client> _clients = [];
     byte[] _key;
     (byte type, long id, byte[] payload)? _latest;
+    long _lastId;
+    int _pairingInProgress;
     readonly System.Threading.Timer _pingTimer;
 
     /// <summary>Raised (on a background thread) when the set of connected clients changes.</summary>
@@ -57,9 +63,10 @@ public sealed class Hub
         lock (_lock) return _clients.Select(c => $"{c.Transport} ({c.Remote})").ToArray();
     }
 
-    public bool HasClient(string transport, string remote)
+    /// <summary>True if a Wi-Fi session already reaches the phone that owns this address.</summary>
+    public bool HasWifiClientFor(string ip)
     {
-        lock (_lock) return _clients.Any(c => c.Transport == transport && c.Remote == remote);
+        lock (_lock) return _clients.Any(c => c.Transport == "Wi-Fi" && (c.Remote == ip || c.PhoneIps.Contains(ip)));
     }
 
     public bool HasClient(string transport)
@@ -79,18 +86,22 @@ public sealed class Hub
     public void Publish(byte type, byte[] payload)
     {
         if (Paused) return;
-        var id = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        lock (_lock) _latest = (type, id, payload);
+        long id;
+        lock (_lock)
+        {
+            // Strictly increasing, even if two copies happen in the same millisecond.
+            id = Math.Max(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), _lastId + 1);
+            _lastId = id;
+            _latest = (type, id, payload);
+        }
         Broadcast(type, id, payload);
     }
 
     void Broadcast(byte type, long id, byte[] payload)
     {
         Client[] targets;
-        byte[] key;
-        lock (_lock) { targets = [.. _clients]; key = _key; }
-        foreach (var c in targets)
-            _ = c.SendAsync(Protocol.Seal(key, type, id, payload)); // fresh nonce per client
+        lock (_lock) targets = [.. _clients];
+        foreach (var c in targets) _ = c.SendAsync(type, id, payload);
     }
 
     static async Task<T> WithTimeout<T>(Stream stream, TimeSpan timeout, Func<CancellationToken, Task<T>> op)
@@ -100,10 +111,16 @@ public sealed class Hub
         return await op(cts.Token);
     }
 
-    static bool IsHello(byte[] key, byte[] body)
+    static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(15);
+
+    static Task<byte[]> ReadSmallFrame(Stream stream) =>
+        WithTimeout(stream, HandshakeTimeout, ct => Protocol.ReadFrameAsync(stream, ct, Protocol.MaxHandshakeFrame));
+
+    static void CheckHello(byte[] sessionKey, byte[] body, bool fromInitiator)
     {
-        var (type, _, payload) = Protocol.Open(key, body);
-        return type == Protocol.TypeHello && payload.AsSpan().SequenceEqual(Protocol.HelloMagic);
+        var (type, _, payload) = Protocol.Open(sessionKey, body);
+        if (type != Protocol.TypeHello || !payload.AsSpan().SequenceEqual(Protocol.HelloPayload(fromInitiator)))
+            throw new CryptographicException("bad hello");
     }
 
     /// <summary>A phone connected to us (Bluetooth): pairing request or encrypted session.</summary>
@@ -111,23 +128,29 @@ public sealed class Hub
     {
         try
         {
-            var mode = await WithTimeout(stream, TimeSpan.FromSeconds(15), async ct =>
+            var mode = await WithTimeout(stream, HandshakeTimeout, async ct =>
             {
                 var m = new byte[1];
                 await stream.ReadExactlyAsync(m, ct);
                 return m[0];
             });
-            var first = await WithTimeout(stream, TimeSpan.FromSeconds(15), ct => Protocol.ReadFrameAsync(stream, ct));
 
             if (mode == Protocol.ModePair)
             {
-                if (allowPairing) await HandlePairingAsync(stream, first);
+                var name = await ReadSmallFrame(stream);
+                if (allowPairing) await HandlePairingAsync(stream, name);
                 return;
             }
-            var key = Key;
-            if (mode != Protocol.ModeConnect || !IsHello(key, first)) return;
-            await Protocol.WriteFrameAsync(stream, Protocol.Seal(key, Protocol.TypeHello, 0, Protocol.HelloMagic));
-            await RunSessionAsync(stream, transport, remote, key);
+            if (mode != Protocol.ModeConnect) return;
+
+            var nI = await ReadSmallFrame(stream);
+            if (nI.Length != Protocol.NonceLength) return;
+            var nR = Protocol.NewNonce();
+            await Protocol.WriteFrameAsync(stream, nR);
+            var sk = Protocol.SessionKey(Key, nI, nR);
+            CheckHello(sk, await ReadSmallFrame(stream), fromInitiator: true);
+            await Protocol.WriteFrameAsync(stream, Protocol.Seal(sk, Protocol.TypeHello, 0, Protocol.HelloPayload(false)));
+            await RunSessionAsync(stream, transport, remote, sk);
         }
         catch (Exception e)
         {
@@ -142,17 +165,25 @@ public sealed class Hub
     /// <summary>We connected to a phone (Wi-Fi). Returns false if it is not a ClipSync phone with our key.</summary>
     public async Task<bool> StartOutgoingAsync(Stream stream, string transport, string remote)
     {
-        var key = Key;
+        byte[] sk;
         try
         {
-            await WithTimeout(stream, TimeSpan.FromSeconds(5), async ct =>
+            var nI = Protocol.NewNonce();
+            await WithTimeout(stream, HandshakeTimeout, async ct =>
             {
                 await stream.WriteAsync(new[] { Protocol.ModeConnect }, ct);
-                await Protocol.WriteFrameAsync(stream, Protocol.Seal(key, Protocol.TypeHello, 0, Protocol.HelloMagic), ct);
+                await Protocol.WriteFrameAsync(stream, nI, ct);
                 return 0;
             });
-            var reply = await WithTimeout(stream, TimeSpan.FromSeconds(5), ct => Protocol.ReadFrameAsync(stream, ct));
-            if (!IsHello(key, reply)) throw new CryptographicException("not a hello");
+            var nR = await ReadSmallFrame(stream);
+            if (nR.Length != Protocol.NonceLength) throw new CryptographicException("bad nonce");
+            sk = Protocol.SessionKey(Key, nI, nR);
+            await WithTimeout(stream, HandshakeTimeout, async ct =>
+            {
+                await Protocol.WriteFrameAsync(stream, Protocol.Seal(sk, Protocol.TypeHello, 0, Protocol.HelloPayload(true)), ct);
+                return 0;
+            });
+            CheckHello(sk, await ReadSmallFrame(stream), fromInitiator: false);
         }
         catch
         {
@@ -161,7 +192,7 @@ public sealed class Hub
         }
         _ = Task.Run(async () =>
         {
-            try { await RunSessionAsync(stream, transport, remote, key); }
+            try { await RunSessionAsync(stream, transport, remote, sk); }
             catch (Exception e) { Log.Write($"{transport} {remote}: {e.GetType().Name}"); }
             finally { try { stream.Dispose(); } catch { } }
         });
@@ -169,21 +200,26 @@ public sealed class Hub
     }
 
     /// <summary>After the handshake: push clipboard to the phone, read its pings and address info.</summary>
-    async Task RunSessionAsync(Stream stream, string transport, string remote, byte[] key)
+    async Task RunSessionAsync(Stream stream, string transport, string remote, byte[] sessionKey)
     {
-        var client = new Client(stream, transport, remote);
+        var client = new Client(stream, transport, remote, sessionKey);
         (byte type, long id, byte[] payload)? latest;
         lock (_lock) { _clients.Add(client); latest = _latest; }
         ClientsChanged?.Invoke();
         try
         {
-            if (latest is { } l) await client.SendAsync(Protocol.Seal(key, l.type, l.id, l.payload));
+            if (latest is { } l) await client.SendAsync(l.type, l.id, l.payload);
             while (true)
             {
                 // The phone pings every 30 s; silence means the connection is dead.
-                var body = await WithTimeout(stream, TimeSpan.FromSeconds(100), ct => Protocol.ReadFrameAsync(stream, ct));
-                var (type, _, payload) = Protocol.Open(Key, body);
-                if (type == Protocol.TypeInfo) PhoneStore.Update(System.Text.Encoding.UTF8.GetString(payload));
+                var body = await WithTimeout(stream, TimeSpan.FromSeconds(100), ct => Protocol.ReadFrameAsync(stream, ct, 64 * 1024));
+                var (type, _, payload) = Protocol.Open(sessionKey, body);
+                if (type == Protocol.TypeInfo)
+                {
+                    var info = Encoding.UTF8.GetString(payload);
+                    client.PhoneIps = PhoneStore.ParseIps(info);
+                    PhoneStore.Update(info);
+                }
             }
         }
         finally
@@ -196,12 +232,22 @@ public sealed class Hub
 
     async Task HandlePairingAsync(Stream stream, byte[] nameBytes)
     {
-        var name = System.Text.Encoding.UTF8.GetString(nameBytes.AsSpan(0, Math.Min(nameBytes.Length, 100)));
-        if (!await ConfirmPairing(name)) return;
-        // Sent over the Bluetooth link, which is encrypted and authenticated by the OS pairing.
-        await Protocol.WriteFrameAsync(stream, Key);
-        // Give the phone time to read before we close.
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        try { await stream.ReadAtLeastAsync(new byte[1], 1, throwOnEndOfStream: false, cts.Token); } catch { }
+        // One confirmation dialog at a time: a paired device cannot flood the screen with requests.
+        if (Interlocked.CompareExchange(ref _pairingInProgress, 1, 0) != 0) return;
+        try
+        {
+            var name = Encoding.UTF8.GetString(nameBytes).Trim();
+            if (name.Length > 60) name = name[..60];
+            if (!await ConfirmPairing(name)) return;
+            // Sent over the Bluetooth link, which is encrypted and authenticated by the OS pairing.
+            await Protocol.WriteFrameAsync(stream, Key);
+            // Give the phone time to read before we close.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            try { await stream.ReadAtLeastAsync(new byte[1], 1, throwOnEndOfStream: false, cts.Token); } catch { }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pairingInProgress, 0);
+        }
     }
 }

@@ -9,6 +9,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>ClipSync</AssemblyName>
     <RootNamespace>ClipSync</RootNamespace>
+    <!-- The repository uses SHA-256 git objects, which the SDK's git queries do not support. -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
 </Project>

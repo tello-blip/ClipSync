@@ -11,3 +11,4 @@ dist/
 *.apk
 *.keystore
 *.jks
+keystore.properties

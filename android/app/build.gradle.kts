@@ -1,6 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
 }
+
+// Release signing: put the keystore details in android/keystore.properties (never committed):
+//   storeFile=C:/path/to/clipsync.jks
+//   storePassword=...
+//   keyAlias=clipsync
+//   keyPassword=...
+val keystoreFile = rootProject.file("keystore.properties")
+val keystore = Properties().apply { if (keystoreFile.exists()) keystoreFile.inputStream().use { load(it) } }
 
 android {
     namespace = "com.crosscopy.clipsync"
@@ -10,8 +20,26 @@ android {
         applicationId = "com.crosscopy.clipsync"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+    }
+
+    signingConfigs {
+        if (keystoreFile.exists()) {
+            create("release") {
+                storeFile = file(keystore.getProperty("storeFile"))
+                storePassword = keystore.getProperty("storePassword")
+                keyAlias = keystore.getProperty("keyAlias")
+                keyPassword = keystore.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+            if (keystoreFile.exists()) signingConfig = signingConfigs.getByName("release")
+        }
     }
 
     compileOptions {
@@ -22,9 +50,6 @@ android {
 
 dependencies {
     implementation("androidx.core:core:1.16.0")
-}
-
-dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 

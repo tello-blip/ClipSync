@@ -37,6 +37,12 @@ public sealed class ClipboardWatcher : NativeWindow, IDisposable
         {
             try { content = Read(); break; }
             catch (ExternalException) { Thread.Sleep(50); } // clipboard busy
+            catch (Exception e)
+            {
+                // Odd formats from some apps must never take the app down.
+                Log.Write("Clipboard read failed: " + e.Message);
+                return;
+            }
         }
         if (content is not { } c || c.data.Length == 0 || c.data.Length > MaxBytes) return;
 

@@ -47,20 +47,6 @@ public static class KeyStore
         return string.Join("-", Enumerable.Range(0, (s.Length + 3) / 4).Select(i => s.Substring(i * 4, Math.Min(4, s.Length - i * 4))));
     }
 
-    /// <summary>LAN IPv4 addresses of this PC, physical Wi-Fi/Ethernet first.</summary>
-    public static List<string> LocalIPv4()
-    {
-        return NetworkInterface.GetAllNetworkInterfaces()
-            .Where(n => n.OperationalStatus == OperationalStatus.Up && n.NetworkInterfaceType != NetworkInterfaceType.Loopback)
-            .OrderBy(n => n.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet ? 0 : 1)
-            .ThenBy(n => n.Description.Contains("Virtual", StringComparison.OrdinalIgnoreCase) || n.Name.Contains("vEthernet") ? 1 : 0)
-            .SelectMany(n => n.GetIPProperties().UnicastAddresses)
-            .Where(a => a.Address.AddressFamily == AddressFamily.InterNetwork && !a.Address.ToString().StartsWith("169.254."))
-            .Select(a => a.Address.ToString())
-            .Distinct()
-            .ToList();
-    }
-
     /// <summary>Every host address of the local IPv4 subnets (only /22 to /30, to keep scans small), except our own.</summary>
     public static IEnumerable<IPAddress> SubnetHosts()
     {
@@ -113,13 +99,22 @@ public static class PhoneStore
         }
     }
 
+    /// <summary>IPv4 addresses from a phone's "port|ip1,ip2" info.</summary>
+    public static string[] ParseIps(string info)
+    {
+        var parts = info.Split('|');
+        if (parts.Length < 2) return [];
+        return parts[1].Split(',', StringSplitOptions.RemoveEmptyEntries)
+            .Where(ip => IPAddress.TryParse(ip, out var a) && a.AddressFamily == AddressFamily.InterNetwork)
+            .Take(8).ToArray();
+    }
+
     /// <summary>Applies the "port|ip1,ip2" info a phone sends after connecting.</summary>
     public static void Update(string info)
     {
         var parts = info.Split('|');
-        if (parts.Length < 2 || !int.TryParse(parts[0], out var port)) return;
-        var eps = parts[1].Split(',', StringSplitOptions.RemoveEmptyEntries)
-            .Select(ip => IPAddress.TryParse(ip, out var a) ? new IPEndPoint(a, port) : null).OfType<IPEndPoint>();
+        if (parts.Length < 2 || !int.TryParse(parts[0], out var port) || port is < 1 or > 65535) return;
+        var eps = ParseIps(info).Select(ip => new IPEndPoint(IPAddress.Parse(ip), port));
         foreach (var ep in eps.Reverse()) Remember(ep, poke: false);
         WifiConnector.Poke();
     }

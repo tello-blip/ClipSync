@@ -27,11 +27,14 @@ public static class WifiConnector
         {
             try
             {
-                foreach (var ep in PhoneStore.Load())
-                    if (!hub.HasClient("Wi-Fi", ep.Address.ToString()))
+                var known = PhoneStore.Load();
+                foreach (var ep in known)
+                    if (!hub.HasWifiClientFor(ep.Address.ToString()))
                         await TryConnectAsync(hub, ep, 1500);
 
-                if (!hub.HasClient("Wi-Fi") && DateTime.UtcNow - _lastScan > TimeSpan.FromMinutes(2))
+                // Scan the LAN only when needed: often while no phone address is known, rarely otherwise.
+                var scanEvery = known.Count == 0 ? TimeSpan.FromMinutes(2) : TimeSpan.FromMinutes(10);
+                if (!hub.HasClient("Wi-Fi") && DateTime.UtcNow - _lastScan > scanEvery)
                 {
                     _lastScan = DateTime.UtcNow;
                     await ScanAsync(hub);

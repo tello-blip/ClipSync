@@ -6,16 +6,26 @@ namespace ClipSync;
 
 /// <summary>
 /// Wire format (same on TCP and Bluetooth):
-///   connection start: 1 byte mode from client: 'C' = encrypted session, 'P' = pairing (Bluetooth only)
 ///   frame: [uint32 BE length][body]
 ///   encrypted body: [nonce 12][ciphertext][tag 16]  (AES-256-GCM)
 ///   plaintext: [type 1][id int64 BE][payload]
+///
+/// Connection start, initiator (I) and responder (R):
+///   I → R: mode byte ('C' session, 'P' Bluetooth pairing)
+///   'C':  I → R: frame nI (16 random bytes)      R → I: frame nR (16 random bytes)
+///         session key = HMAC-SHA256(shared key, "clipsync-session-v2" | nI | nR)
+///         I → R: sealed HELLO "CLIPSYNC2I"        R → I: sealed HELLO "CLIPSYNC2R"
+///         every following frame is sealed with the session key.
+///   Fresh nonces on both sides make every session key unique, so recorded traffic cannot be replayed.
 /// </summary>
 public static class Protocol
 {
     public const int TcpPort = 8765;
     public static readonly Guid ServiceUuid = Guid.Parse("6f1c2b9e-4d3a-4f8e-9a51-c3d2e7b8a041");
     public const int MaxFrame = 32 * 1024 * 1024;
+    /// <summary>Limit for frames read before the peer has proven it knows the key.</summary>
+    public const int MaxHandshakeFrame = 1024;
+    public const int NonceLength = 16;
 
     public const byte ModeConnect = (byte)'C';
     public const byte ModePair = (byte)'P';
@@ -26,7 +36,14 @@ public static class Protocol
     public const byte TypeInfo = 17;
     public const byte TypePing = 18;
 
-    public static readonly byte[] HelloMagic = Encoding.ASCII.GetBytes("CLIPSYNC1");
+    public static readonly byte[] HelloMagic = Encoding.ASCII.GetBytes("CLIPSYNC2");
+
+    public static byte[] HelloPayload(bool initiator) => [.. HelloMagic, (byte)(initiator ? 'I' : 'R')];
+
+    public static byte[] NewNonce() => RandomNumberGenerator.GetBytes(NonceLength);
+
+    public static byte[] SessionKey(byte[] key, byte[] nI, byte[] nR) =>
+        HMACSHA256.HashData(key, (byte[])[.. Encoding.ASCII.GetBytes("clipsync-session-v2"), .. nI, .. nR]);
 
     public static async Task WriteFrameAsync(Stream s, byte[] body, CancellationToken ct = default)
     {
@@ -37,12 +54,12 @@ public static class Protocol
         await s.FlushAsync(ct);
     }
 
-    public static async Task<byte[]> ReadFrameAsync(Stream s, CancellationToken ct = default)
+    public static async Task<byte[]> ReadFrameAsync(Stream s, CancellationToken ct = default, int maxLength = MaxFrame)
     {
         var header = new byte[4];
         await s.ReadExactlyAsync(header, ct);
         var len = BinaryPrimitives.ReadUInt32BigEndian(header);
-        if (len > MaxFrame) throw new IOException("frame too large");
+        if (len > maxLength) throw new IOException("frame too large");
         var body = new byte[len];
         await s.ReadExactlyAsync(body, ct);
         return body;

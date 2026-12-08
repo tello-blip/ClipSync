@@ -7,20 +7,30 @@ import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.UUID
 import javax.crypto.Cipher
+import javax.crypto.Mac
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
  * Same wire format as the PC (pc/ClipSync/Protocol.cs):
- *   connection start: 1 byte mode ('C' encrypted session, 'P' Bluetooth pairing)
  *   frame: [uint32 BE length][body]
  *   encrypted body: [nonce 12][ciphertext + tag 16]   AES-256-GCM
  *   plaintext: [type 1][id int64 BE][payload]
+ *
+ * Connection start, initiator (I) and responder (R):
+ *   I → R: mode byte ('C' session, 'P' Bluetooth pairing)
+ *   'C':  I → R: nI (16 random bytes)   R → I: nR (16 random bytes)
+ *         session key = HMAC-SHA256(shared key, "clipsync-session-v2" | nI | nR)
+ *         I → R: sealed HELLO "CLIPSYNC2I"   R → I: sealed HELLO "CLIPSYNC2R"
+ *         every following frame is sealed with the session key, so recorded traffic cannot be replayed.
  */
 object Protocol {
     const val TCP_PORT = 8765
     val SERVICE_UUID: UUID = UUID.fromString("6f1c2b9e-4d3a-4f8e-9a51-c3d2e7b8a041")
-    private const val MAX_FRAME = 32 * 1024 * 1024
+    const val MAX_FRAME = 32 * 1024 * 1024
+    /** Limit for frames read before the peer has proven it knows the key. */
+    const val MAX_HANDSHAKE_FRAME = 1024
+    const val NONCE_LENGTH = 16
 
     const val MODE_CONNECT = 'C'.code
     const val MODE_PAIR = 'P'.code
@@ -31,7 +41,23 @@ object Protocol {
     const val TYPE_INFO = 17
     const val TYPE_PING = 18
 
-    val HELLO = "CLIPSYNC1".toByteArray(Charsets.US_ASCII)
+    val HELLO = "CLIPSYNC2".toByteArray(Charsets.US_ASCII)
+
+    fun helloPayload(initiator: Boolean): ByteArray = HELLO + (if (initiator) 'I' else 'R').code.toByte()
+
+    fun newNonce(): ByteArray = ByteArray(NONCE_LENGTH).also { random.nextBytes(it) }
+
+    fun sessionKey(key: ByteArray, nI: ByteArray, nR: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(key, "HmacSHA256"))
+        return mac.doFinal("clipsync-session-v2".toByteArray(Charsets.US_ASCII) + nI + nR)
+    }
+
+    /** Opens a HELLO and checks it came from the expected side; throws otherwise. */
+    fun checkHello(sessionKey: ByteArray, body: ByteArray, fromInitiator: Boolean) {
+        val m = open(sessionKey, body)
+        if (m.type != TYPE_HELLO || !m.payload.contentEquals(helloPayload(fromInitiator))) throw IOException("bad hello")
+    }
 
     private val random = SecureRandom()
 
@@ -43,9 +69,9 @@ object Protocol {
         out.flush()
     }
 
-    fun readFrame(input: DataInputStream): ByteArray {
+    fun readFrame(input: DataInputStream, maxLength: Int = MAX_FRAME): ByteArray {
         val len = input.readInt()
-        if (len < 0 || len > MAX_FRAME) throw IOException("frame too large")
+        if (len < 0 || len > maxLength) throw IOException("frame too large")
         return ByteArray(len).also { input.readFully(it) }
     }
 

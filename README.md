@@ -38,11 +38,33 @@ Il PC manda la chiave sul collegamento Bluetooth, che è già cifrato dal sistem
 - **Pausa**: dal menu dell'icona del PC.
 - **Nuova chiave**: dal menu del PC. Scollega tutti i telefoni, che vanno poi associati di nuovo (utile se perdi il telefono).
 
+## Requisiti
+
+- **PC**: Windows 10 versione 2004 o successiva, oppure Windows 11, con il .NET 9 Desktop Runtime (oppure la versione autonoma, vedi *Compilare*). Il Bluetooth è facoltativo.
+- **Telefono o tablet**: Android 8.0 o successivo. Wi-Fi e Bluetooth sono facoltativi, ma ne serve almeno uno.
+- PC e telefono devono avere la stessa versione di ClipSync: la 1.1 non si collega alla 1.0.
+
+## Sicurezza
+
+- Al primo avvio il PC crea una chiave casuale a 256 bit, protetta con DPAPI. Sul telefono la chiave è cifrata con una chiave dell'Android Keystore, che non esce dal dispositivo.
+- Ogni connessione inizia con una sfida: entrambe le parti mandano un numero casuale e ne ricavano una chiave di sessione (HMAC-SHA256). Il traffico registrato non si può quindi riusare, e chi non ha la chiave non va oltre il primo messaggio.
+- Tutti i messaggi sono cifrati e autenticati con AES-256-GCM, sia via Wi-Fi sia via Bluetooth.
+- Prima che l'altra parte abbia dimostrato di avere la chiave, si accettano solo messaggi piccoli (1 KB). Il telefono gestisce al massimo 8 connessioni non ancora verificate alla volta.
+- L'associazione Bluetooth richiede un accoppiamento autenticato del sistema e una conferma sul PC. Il PC mostra una sola richiesta di associazione alla volta.
+- I dati dell'app Android sono esclusi da backup e trasferimenti su un nuovo dispositivo.
+
+## Affidabilità
+
+- **PC**: gli errori imprevisti vengono scritti nel log e l'app continua a funzionare. Se il Bluetooth non è disponibile (adattatore spento, driver non pronto) riprova ogni minuto. Dopo lo standby si ricollega subito.
+- **Telefono**: il servizio riparte da solo dopo un errore, dopo il riavvio del telefono e dopo un aggiornamento dell'app. I testi molto lunghi (oltre 200 KB) passano come file, perché gli appunti di Android hanno un limite di circa 1 MB.
+- **Connessione**: se il Wi-Fi cade, entro circa 20 secondi si passa al Bluetooth. Le connessioni morte si riconoscono in circa 100 secondi.
+
 ## Limiti
 
 - Funziona solo da Windows ad Android: Android non permette alle app di leggere gli appunti in background.
 - Via Bluetooth uno screenshot grande impiega qualche secondo.
 - Testo e immagini fino a 20 MB.
+- Le reti Wi-Fi con "isolamento dei client" (molte reti ospiti o aziendali) bloccano il collegamento diretto: in quel caso ClipSync usa il Bluetooth.
 
 ## Problemi
 
@@ -50,17 +72,38 @@ Il PC manda la chiave sul collegamento Bluetooth, che è già cifrato dal sistem
 - Chiave del PC: `%APPDATA%\ClipSync\key` (protetta con DPAPI, leggibile solo dal tuo utente Windows).
 - Indirizzi Wi-Fi dei telefoni noti al PC: `%APPDATA%\ClipSync\phones.txt`.
 - Stato sul telefono: nella notifica fissa e nella schermata dell'app.
+- **Il telefono si scollega a schermo spento**: alcuni produttori (Samsung, Xiaomi, Huawei, OnePlus…) chiudono le app in background. Oltre a *Non ottimizzare la batteria*, segui le istruzioni per il tuo modello su https://dontkillmyapp.com.
+- **Xiaomi / MIUI / HyperOS**: nelle autorizzazioni dell'app consenti anche l'accesso agli *Appunti*.
+- **Dopo "Nuova chiave" sul PC**: sul telefono compare "Rifiutato dal PC". Associalo di nuovo.
 
 ## Compilare
 
 ```powershell
-# PC
+# PC, richiede il .NET 9 Desktop Runtime sul computer di destinazione
 dotnet publish pc\ClipSync\ClipSync.csproj -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o dist
+
+# PC, versione autonoma (più grande, non richiede .NET); usa win-arm64 per i PC ARM
+dotnet publish pc\ClipSync\ClipSync.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -o dist\standalone
 
 # Android (JDK di Android Studio)
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
-cd android; .\gradlew.bat assembleDebug
+cd android; .\gradlew.bat testDebugUnitTest assembleDebug
 ```
+
+### APK firmato per la pubblicazione
+
+L'APK di debug va bene solo per le prove. Per distribuirlo:
+
+1. Crea una chiave, una volta sola, e conservala **fuori dal repository** (se la perdi non puoi più aggiornare l'app):
+   `keytool -genkeypair -v -keystore C:\chiavi\clipsync.jks -alias clipsync -keyalg RSA -keysize 4096 -validity 10000`
+2. Crea `android/keystore.properties` (è escluso da git):
+   ```
+   storeFile=C:/chiavi/clipsync.jks
+   storePassword=...
+   keyAlias=clipsync
+   keyPassword=...
+   ```
+3. `.\gradlew.bat assembleRelease` crea `android/app/build/outputs/apk/release/app-release.apk`.
 
 ## Struttura
 
@@ -77,6 +120,7 @@ android/            app Android (Kotlin, solo androidx.core)
   Config.kt         impostazioni, chiave protetta dall'Android Keystore
   ClipService.kt    servizio in primo piano: ascolto Wi-Fi :8765, Bluetooth di riserva, scrittura degli appunti
   MainActivity.kt   schermata: associazione, avvio/arresto
+  ProtocolTest.kt   test: cifratura, sfida, limiti, compatibilità con l'app del PC
 ```
 
 ## Licenza
