@@ -11,6 +11,12 @@
     <RootNamespace>ClipSync</RootNamespace>
     <!-- The repository uses SHA-256 git objects, which the SDK's git queries do not support. -->
     <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <!-- Lets Linux compile this project too (only to check it: it runs on Windows). -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
   </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\ClipSync.Core\ClipSync.Core.csproj" />
+  </ItemGroup>
 
 </Project>
