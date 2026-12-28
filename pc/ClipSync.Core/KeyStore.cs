@@ -6,9 +6,21 @@ using System.Text;
 
 namespace ClipSync;
 
-/// <summary>The shared AES-256 key, stored in %APPDATA%\ClipSync\key protected by DPAPI (current user).</summary>
+/// <summary>How the key is protected on disk: each operating system has its own way.</summary>
+public interface IKeyProtector
+{
+    byte[] Protect(byte[] key);
+    /// <summary>Throws CryptographicException if the stored data is not usable.</summary>
+    byte[] Unprotect(byte[] stored);
+}
+
+/// <summary>The shared AES-256 key, stored in %APPDATA%\ClipSync\key (Linux: ~/.config/ClipSync/key).</summary>
 public static class KeyStore
 {
+    /// <summary>Set once by the desktop app at startup, before the key is used.</summary>
+    public static IKeyProtector? Protector { get; set; }
+    static IKeyProtector Active => Protector ?? throw new InvalidOperationException("KeyStore.Protector not set");
+
     static readonly string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ClipSync");
     static readonly string KeyFile = Path.Combine(Dir, "key");
 
@@ -16,7 +28,7 @@ public static class KeyStore
     {
         if (File.Exists(KeyFile))
         {
-            try { return ProtectedData.Unprotect(File.ReadAllBytes(KeyFile), null, DataProtectionScope.CurrentUser); }
+            try { return Active.Unprotect(File.ReadAllBytes(KeyFile)); }
             catch (CryptographicException) { /* corrupted: regenerate */ }
         }
         return Regenerate();
@@ -26,8 +38,21 @@ public static class KeyStore
     {
         var key = RandomNumberGenerator.GetBytes(32);
         Directory.CreateDirectory(Dir);
-        File.WriteAllBytes(KeyFile, ProtectedData.Protect(key, null, DataProtectionScope.CurrentUser));
+        WritePrivate(KeyFile, Active.Protect(key));
         return key;
+    }
+
+    /// <summary>On Linux the file is created readable by its owner only, so the key is never exposed, not even briefly.</summary>
+    static void WritePrivate(string path, byte[] data)
+    {
+        var options = new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write };
+        if (!OperatingSystem.IsWindows())
+        {
+            File.Delete(path); // the mode below only applies to new files
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+        using var file = new FileStream(path, options);
+        file.Write(data);
     }
 
     const string Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
